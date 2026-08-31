@@ -50,5 +50,60 @@ demo_project:
 - Actions > Manage Access > IDBroker Mappings . [Reference](https://docs.cloudera.com/cdf-datahub/7.2.15/flink-analyzing-data/topics/cdf-datahub-sa-create-idbroker-mapping.html)
 - Also make sure the workload password is set either through UI or CLI. [Reference](https://docs.cloudera.com/management-console/cloud/user-management/topics/mc-setting-the-ipa-password.html)
 
+## Apache Iceberg support
+
+The adapter supports the Apache Iceberg table format via `file_format='iceberg'` for
+tables, incremental models, seeds, and snapshots.
+
+- Incremental strategies: `append`, `merge`, and `insert_overwrite` are all supported
+  for Iceberg. `merge` uses `create or replace table` / `MERGE INTO` semantics.
+- `incremental_predicates` are passed into the `MERGE ... ON` clause so the merge can
+  prune the target instead of scanning the whole table.
+- `tblproperties` sets table properties on create (for example Iceberg `format-version`
+  or `write.merge.mode`).
+- `on_schema_change: sync_all_columns` supports dropping columns for Iceberg tables.
+
+Iceberg catalog/extension wiring must be provided via Spark configuration (see
+`livy_session_parameters` in the profile or `spark_session_config` below).
+
+Incremental merge example:
+
+```sql
+{{ config(
+    materialized          = 'incremental',
+    file_format           = 'iceberg',
+    incremental_strategy   = 'merge',
+    unique_key             = 'id',
+    incremental_predicates = ["DBT_INTERNAL_DEST.event_date >= current_date - interval 7 days"],
+    tblproperties          = {'format-version': '2', 'write.merge.mode': 'merge-on-read'}
+) }}
+
+select id, event_date, payload from {{ ref('source_events') }}
+{% if is_incremental() %}
+where event_date >= current_date - interval 7 days
+{% endif %}
+```
+
+## Dynamic Spark session configuration
+
+Apply Spark session settings per model with the `spark_session_config` config. Each
+key/value is issued as a `SET key=value` statement before the model builds. This works
+with the shared Livy SQL session, so set the properties each model needs (or a
+project-level default via `+spark_session_config`).
+
+```sql
+{{ config(
+    materialized         = 'incremental',
+    file_format          = 'iceberg',
+    incremental_strategy = 'insert_overwrite',
+    partition_by         = ['event_date'],
+    spark_session_config = {
+      'spark.sql.shuffle.partitions': '400',
+      'spark.sql.sources.partitionOverwriteMode': 'dynamic'
+    }
+) }}
+select ...
+```
+
 ## Supported features
 Please see the original adapter documentation: https://github.com/dbt-labs/dbt-spark and https://docs.getdbt.com/reference/warehouse-profiles/spark-profile
