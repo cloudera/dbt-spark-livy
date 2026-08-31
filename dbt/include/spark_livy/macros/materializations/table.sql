@@ -11,10 +11,18 @@
 
   {{ run_hooks(pre_hooks) }}
 
+  {#-- Apply any dynamic Spark session configuration for this model --#}
+  {{ set_session_properties() }}
+
+  {%- set file_format = config.get('file_format', validator=validation.any[basestring]) -%}
+
   -- setup: if the target relation already exists, drop it
-  -- in case if the existing and future table is delta, we want to do a
+  -- in case the existing and future table is delta or iceberg, we want to do a
   -- create or replace table instead of dropping, so we don't have the table unavailable
-  {% if old_relation and not (old_relation.is_delta and config.get('file_format', validator=validation.any[basestring]) == 'delta') -%}
+  {% set is_replaceable = old_relation
+        and ((old_relation.is_delta and file_format == 'delta')
+             or (old_relation.is_iceberg and file_format == 'iceberg')) %}
+  {% if old_relation and not is_replaceable -%}
     {{ adapter.drop_relation(old_relation) }}
   {%- endif %}
 

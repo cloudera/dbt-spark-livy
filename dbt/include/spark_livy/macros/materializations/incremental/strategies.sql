@@ -19,9 +19,9 @@
 {% endmacro %}
 
 
-{% macro spark_livy__get_merge_sql(target, source, unique_key, dest_columns, predicates=none) %}
+{% macro spark_livy__get_merge_sql(target, source, unique_key, dest_columns, incremental_predicates=none) %}
   {# need dest_columns for merge_exclude_columns, default to use "*" #}
-  {%- set predicates = [] if predicates is none else [] + predicates -%}
+  {%- set predicates = [] if incremental_predicates is none else [] + incremental_predicates -%}
   {%- set dest_columns = adapter.get_columns_in_relation(target) -%}
   {%- set merge_update_columns = config.get('merge_update_columns') -%}
   {%- set merge_exclude_columns = config.get('merge_exclude_columns') -%}
@@ -62,7 +62,7 @@
 {% endmacro %}
 
 
-{% macro dbt_spark_get_incremental_sql(strategy, source, target, unique_key) %}
+{% macro dbt_spark_get_incremental_sql(strategy, source, target, unique_key, incremental_predicates=none) %}
   {%- if strategy == 'append' -%}
     {#-- insert new records into existing table, without updating or overwriting #}
     {{ get_insert_into_sql(source, target) }}
@@ -70,8 +70,9 @@
     {#-- insert statements don't like CTEs, so support them via a temp view #}
     {{ get_insert_overwrite_sql(source, target) }}
   {%- elif strategy == 'merge' -%}
-  {#-- merge all columns with databricks delta - schema changes are handled for us #}
-    {{ get_merge_sql(target, source, unique_key, dest_columns=none, predicates=none) }}
+  {#-- merge all columns for datasources which implement MERGE INTO (e.g. delta, hudi, iceberg) - schema changes are handled for us #}
+  {#-- predicates passed positionally so it works whether dbt-core names the arg `predicates` (<=1.3) or `incremental_predicates` (>=1.4) #}
+    {{ get_merge_sql(target, source, unique_key, none, incremental_predicates) }}
   {%- else -%}
     {% set no_sql_for_strategy_msg -%}
       No known SQL for the incremental strategy provided: {{ strategy }}

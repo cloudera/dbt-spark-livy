@@ -11,6 +11,7 @@
 
   {%- set unique_key = config.get('unique_key', none) -%}
   {%- set partition_by = config.get('partition_by', none) -%}
+  {%- set incremental_predicates = config.get('predicates', none) or config.get('incremental_predicates', none) -%}
   {%- set language = model['language'] -%}
   {%- set on_schema_change = incremental_validate_on_schema_change(config.get('on_schema_change'), default='ignore') -%}
   {%- set target_relation = this -%}
@@ -32,6 +33,9 @@
   {#-- Run pre-hooks --#}
   {{ run_hooks(pre_hooks) }}
 
+  {#-- Apply any dynamic Spark session configuration for this model --#}
+  {{ set_session_properties() }}
+
   {#-- Incremental run logic --#}
   {%- if existing_relation is none -%}
     {#-- Relation must be created --#}
@@ -40,8 +44,8 @@
     {%- endcall -%}
   {%- elif existing_relation.is_view or should_full_refresh() -%}
     {#-- Relation must be dropped & recreated --#}
-    {% set is_delta = (file_format == 'delta' and existing_relation.is_delta) %}
-    {% if not is_delta %} {#-- If Delta, we will `create or replace` below, so no need to drop --#}
+    {% set is_replaceable = (file_format == 'delta' and existing_relation.is_delta) or (file_format == 'iceberg' and existing_relation.is_iceberg) %}
+    {% if not is_replaceable %} {#-- Delta/Iceberg support `create or replace` below, so no need to drop --#}
       {% do adapter.drop_relation(existing_relation) %}
     {% endif %}
     {%- call statement('main', language=language) -%}
@@ -54,7 +58,7 @@
     {%- endcall -%}
     {%- do process_schema_changes(on_schema_change, tmp_relation, existing_relation) -%}
     {%- call statement('main') -%}
-      {{ dbt_spark_get_incremental_sql(strategy, tmp_relation, target_relation, unique_key) }}
+      {{ dbt_spark_get_incremental_sql(strategy, tmp_relation, target_relation, unique_key, incremental_predicates) }}
     {%- endcall -%}
     {%- if language == 'python' -%}
       {#--

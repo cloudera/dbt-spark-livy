@@ -50,6 +50,22 @@
 {%- endmacro -%}
 
 
+{% macro tblproperties_clause() -%}
+  {{ return(adapter.dispatch('tblproperties_clause', 'dbt')()) }}
+{%- endmacro -%}
+
+{% macro spark_livy__tblproperties_clause() -%}
+  {%- set tblproperties = config.get('tblproperties') -%}
+  {%- if tblproperties is not none %}
+    tblproperties (
+      {%- for prop in tblproperties -%}
+      '{{ prop }}' = '{{ tblproperties[prop] }}' {% if not loop.last %}, {% endif %}
+      {%- endfor %}
+    )
+  {%- endif %}
+{%- endmacro -%}
+
+
 {% macro comment_clause() %}
   {{ return(adapter.dispatch('comment_clause', 'dbt')()) }}
 {%- endmacro -%}
@@ -133,7 +149,7 @@
     {%- if temporary -%}
       {{ create_temporary_view(relation, compiled_code) }}
     {%- else -%}
-      {% if config.get('file_format', validator=validation.any[basestring]) == 'delta' %}
+      {% if config.get('file_format', validator=validation.any[basestring]) in ['delta', 'iceberg'] %}
         create or replace table {{ relation }}
       {% else %}
         create table {{ relation }}
@@ -144,6 +160,7 @@
       {{ clustered_cols(label="clustered by") }}
       {{ location_clause() }}
       {{ comment_clause() }}
+      {{ tblproperties_clause() }}
       as
       {{ compiled_code }}
     {%- endif -%}
@@ -202,6 +219,31 @@
   {% do return(load_result('list_relations_without_caching').table) %}
 {% endmacro %}
 
+{#-- v2/Iceberg-safe relation listing. `show table extended ... like` is a
+     v1-only command and fails on v2 catalogs, so the adapter falls back to
+     these commands, which every catalog supports. --#}
+{% macro list_tables_without_caching(schema_relation) %}
+  {{ return(adapter.dispatch('list_tables_without_caching', 'dbt')(schema_relation)) }}
+{% endmacro %}
+
+{% macro spark_livy__list_tables_without_caching(schema_relation) %}
+  {% call statement('list_tables_without_caching', fetch_result=True) -%}
+    show tables in {{ schema_relation }}
+  {% endcall %}
+  {% do return(load_result('list_tables_without_caching').table) %}
+{% endmacro %}
+
+{% macro list_views_without_caching(schema_relation) %}
+  {{ return(adapter.dispatch('list_views_without_caching', 'dbt')(schema_relation)) }}
+{% endmacro %}
+
+{% macro spark_livy__list_views_without_caching(schema_relation) %}
+  {% call statement('list_views_without_caching', fetch_result=True) -%}
+    show views in {{ schema_relation }}
+  {% endcall %}
+  {% do return(load_result('list_views_without_caching').table) %}
+{% endmacro %}
+
 {% macro spark_livy__list_schemas(database) -%}
   {% call statement('list_schemas', fetch_result=True, auto_begin=False) %}
     show databases
@@ -241,7 +283,7 @@
 {% endmacro %}
 
 {% macro spark_livy__alter_column_comment(relation, column_dict) %}
-  {% if config.get('file_format', validator=validation.any[basestring]) in ['delta', 'hudi'] %}
+  {% if config.get('file_format', validator=validation.any[basestring]) in ['delta', 'hudi', 'iceberg'] %}
     {% for column_name in column_dict %}
       {% set comment = column_dict[column_name]['description'] %}
       {% set escaped_comment = comment | replace('\'', '\\\'') %}
@@ -275,7 +317,10 @@
 
 {% macro spark_livy__alter_relation_add_remove_columns(relation, add_columns, remove_columns) %}
 
-  {% if remove_columns %}
+  {%- set is_iceberg = relation.is_iceberg
+        or config.get('file_format', validator=validation.any[basestring]) == 'iceberg' -%}
+
+  {% if remove_columns and not is_iceberg %}
     {% set platform_name = 'Delta Lake' if relation.is_delta else 'Apache Spark' %}
     {{ exceptions.raise_compiler_error(platform_name + ' does not support dropping columns from tables') }}
   {% endif %}
@@ -284,17 +329,66 @@
     {% set add_columns = [] %}
   {% endif %}
 
-  {% set sql -%}
-
-     alter {{ relation.type }} {{ relation }}
-
-       {% if add_columns %} add columns {% endif %}
+  {% if add_columns %}
+    {% set add_sql -%}
+       alter {{ relation.type }} {{ relation }} add columns
             {% for column in add_columns %}
                {{ column.name }} {{ column.data_type }}{{ ',' if not loop.last }}
             {% endfor %}
+    {%- endset -%}
+    {% do run_query(add_sql) %}
+  {% endif %}
 
-  {%- endset -%}
-
-  {% do run_query(sql) %}
+  {#-- Iceberg is the only supported format that allows dropping columns --#}
+  {% if remove_columns and is_iceberg %}
+    {% set remove_sql -%}
+       alter {{ relation.type }} {{ relation }} drop columns
+            {% for column in remove_columns %}
+               {{ column.name }}{{ ',' if not loop.last }}
+            {% endfor %}
+    {%- endset -%}
+    {% do run_query(remove_sql) %}
+  {% endif %}
 
 {% endmacro %}
+
+
+{#--
+  Dynamically apply Spark session configuration for the current model.
+
+  Reads the `spark_session_config` model config (a mapping of Spark conf
+  keys to values) and issues a `SET key=value` statement for each entry.
+
+  Because the Livy connection method reuses a single shared SQL session for
+  the whole dbt invocation, these settings persist across models. To avoid
+  configuration leaking between models, set the properties you need on every
+  model that requires them (or set sensible defaults at the project level via
+  `+spark_session_config`).
+
+  Example (model config):
+    {{ config(
+        materialized='incremental',
+        file_format='iceberg',
+        spark_session_config={
+          'spark.sql.shuffle.partitions': '200',
+          'spark.sql.sources.partitionOverwriteMode': 'dynamic'
+        }
+    ) }}
+--#}
+{% macro set_session_properties() -%}
+  {{ return(adapter.dispatch('set_session_properties', 'dbt')()) }}
+{%- endmacro -%}
+
+{% macro spark_livy__set_session_properties() -%}
+  {%- set session_config = config.get('spark_session_config') -%}
+  {%- if session_config is not none -%}
+    {%- if session_config is not mapping -%}
+      {% do exceptions.raise_compiler_error("`spark_session_config` must be a mapping of Spark conf keys to values.") %}
+    {%- endif -%}
+    {%- for key in session_config -%}
+      {%- call statement('set_session_property_' ~ loop.index) -%}
+        set {{ key }} = {{ session_config[key] }}
+      {%- endcall -%}
+    {%- endfor -%}
+  {%- endif -%}
+{%- endmacro -%}

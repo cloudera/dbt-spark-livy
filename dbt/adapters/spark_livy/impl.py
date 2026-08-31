@@ -33,6 +33,8 @@ logger = AdapterLogger("Spark")
 GET_COLUMNS_IN_RELATION_RAW_MACRO_NAME = "get_columns_in_relation_raw"
 LIST_SCHEMAS_MACRO_NAME = "list_schemas"
 LIST_RELATIONS_MACRO_NAME = "list_relations_without_caching"
+LIST_TABLES_MACRO_NAME = "list_tables_without_caching"
+LIST_VIEWS_MACRO_NAME = "list_views_without_caching"
 DROP_RELATION_MACRO_NAME = "drop_relation"
 FETCH_TBL_PROPERTIES_MACRO_NAME = "fetch_tbl_properties"
 
@@ -49,6 +51,8 @@ class SparkConfig(AdapterConfig):
     buckets: Optional[int] = None
     options: Optional[Dict[str, str]] = None
     merge_update_columns: Optional[str] = None
+    tblproperties: Optional[Dict[str, str]] = None
+    spark_session_config: Optional[Dict[str, Any]] = None
 
 
 class SparkAdapter(SQLAdapter):
@@ -138,10 +142,17 @@ class SparkAdapter(SQLAdapter):
             errmsg = getattr(e, "msg", "")
             if f"Database '{schema_relation}' not found" in errmsg:
                 return []
-            else:
-                description = "Error while retrieving information about"
-                logger.debug(f"{description} {schema_relation}: {e.msg}")
-                return []
+            # `show table extended ... like '*'` is a v1-only command and fails
+            # on v2 catalogs (e.g. the Iceberg SparkSessionCatalog). Previously
+            # this error was swallowed and an empty list returned, which made
+            # dbt believe existing tables did not exist - so incremental models
+            # never merged, they recreated the table every run. Fall back to a
+            # v2-safe listing instead.
+            logger.debug(
+                f"`show table extended` failed for {schema_relation}, falling back "
+                f"to `show tables`/`show views`: {errmsg}"
+            )
+            return self._list_relations_v2_safe(schema_relation)
 
         relations = []
         for row in results:
@@ -154,6 +165,7 @@ class SparkAdapter(SQLAdapter):
             rel_type = RelationType.View if "Type: VIEW" in information else RelationType.Table
             is_delta = "Provider: delta" in information
             is_hudi = "Provider: hudi" in information
+            is_iceberg = "Provider: iceberg" in information
             relation = self.Relation.create(
                 schema=_schema,
                 identifier=name,
@@ -161,6 +173,65 @@ class SparkAdapter(SQLAdapter):
                 information=information,
                 is_delta=is_delta,
                 is_hudi=is_hudi,
+                is_iceberg=is_iceberg,
+            )
+            relations.append(relation)
+
+        # Some catalogs return an empty result from `show table extended` even
+        # when tables exist. Confirm via the v2-safe path before concluding the
+        # schema is empty (otherwise incremental models would silently recreate).
+        if not relations:
+            relations = self._list_relations_v2_safe(schema_relation)
+
+        return relations
+
+    def _list_relations_v2_safe(self, schema_relation: SparkRelation) -> List[SparkRelation]:
+        """List relations using `show tables`/`show views`, which are supported on
+        v2 catalogs (Iceberg SparkSessionCatalog, Unity, etc.) where
+        `show table extended ... like` is not.
+
+        Provider flags (is_delta/is_hudi/is_iceberg) cannot be derived cheaply
+        here, so they are left unset. The materializations handle that safely:
+        existence and view-vs-table type are what drive the create/merge/drop
+        decisions, and those are resolved here.
+        """
+        try:
+            tables = self.execute_macro(
+                LIST_TABLES_MACRO_NAME, kwargs={"schema_relation": schema_relation}
+            )
+        except dbt.exceptions.RuntimeException as e:
+            errmsg = getattr(e, "msg", "")
+            if f"Database '{schema_relation}' not found" in errmsg:
+                return []
+            logger.debug(f"Error while listing tables in {schema_relation}: {errmsg}")
+            return []
+
+        # Determine which names are views so we can type them correctly.
+        view_names = set()
+        try:
+            views = self.execute_macro(
+                LIST_VIEWS_MACRO_NAME, kwargs={"schema_relation": schema_relation}
+            )
+            for row in views:
+                # `show views` columns: namespace, viewName, isTemporary
+                view_names.add(row[1] if len(row) >= 2 else row[0])
+        except dbt.exceptions.RuntimeException as e:
+            logger.debug(
+                f"Could not list views in {schema_relation}: {getattr(e, 'msg', '')}"
+            )
+
+        relations = []
+        for row in tables:
+            # `show tables` columns: namespace, tableName, isTemporary
+            if len(row) >= 3 and row[2]:  # skip temporary views
+                continue
+            name = row[1] if len(row) >= 2 else row[0]
+            rel_type = RelationType.View if name in view_names else RelationType.Table
+            relation = self.Relation.create(
+                schema=schema_relation.schema,
+                identifier=name,
+                type=rel_type,
+                information="",
             )
             relations.append(relation)
 
